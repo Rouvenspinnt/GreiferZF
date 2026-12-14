@@ -32,7 +32,7 @@ const uint8_t Y_LI_MIN_ENDSTOP = 66, Y_LI_MAX_ENDSTOP = 65;
 const uint8_t Z_ENDSTOP = 18;
 // Greifer-Endschalter "Kralle zu": RAMPS-Anschluss Z-Max (Pin 19), gegen GND.
 const uint8_t K_ENDSTOP = 19;
-const bool K_ENDSTOP_NC = true;   // true = Oeffner (NC), false = Schliesser (NO)
+const bool K_ENDSTOP_NC = false;  // true = Oeffner (NC), false = Schliesser (NO)
 
 // ---- MOTOREN ----
 const int STEPS_PER_REV = 200;
