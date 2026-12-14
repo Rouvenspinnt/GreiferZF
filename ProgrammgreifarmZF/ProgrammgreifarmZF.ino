@@ -1,8 +1,17 @@
 // Greifautomat – Arduino Mega 2560 + RAMPS 1.5
-// Steckplätze: X, Y, Z, E0 (= Greifer K). Enable-Pins: LOW = Motor an.
+// Steckplaetze: X, Y, Z, E0 (= Greifer/Kralle K). Enable-Pins: LOW = Motor an.
+//
+// Ablauf beim Einschalten und nach dem Reset-Taster:
+//   Z hoch bis Endschalter -> Kralle zu bis Endschalter -> X/Y in Home-Position -> bereit
+// Spielablauf nach dem Start-Taster:
+//   Z faellt -> Kralle zu -> Z hoch -> zurueck zum Auswurf -> Kralle auf -> bereit
 #include <MobaTools.h>
 
-// ---- SERIELLE AUSGABE ----
+// ============================================================================
+// EINSTELLUNGEN
+// ============================================================================
+
+// ---- Serielle Ausgabe ----
 // Pin 1 (TX0) ist der Sendepin der seriellen Schnittstelle und wird hier fuer
 // den Reset-Taster benutzt. Deshalb ist die Ausgabe standardmaessig aus (0).
 // Zum Fehlersuchen am PC auf 1 stellen - dann geht der Reset-Taster nicht.
@@ -15,84 +24,108 @@
   #define LOGLN(x)
 #endif
 
-// ---- PINS (RAMPS 1.5) ----
+// ---- Pins (RAMPS 1.5) ----
 const uint8_t X_STEP = 54, X_DIR = 55, X_EN = 38;
 const uint8_t Y_STEP = 60, Y_DIR = 61, Y_EN = 56;
 const uint8_t Z_STEP = 46, Z_DIR = 48, Z_EN = 62;
-const uint8_t K_STEP = 26, K_DIR = 28, K_EN = 24;   // E0
+const uint8_t K_STEP = 26, K_DIR = 28, K_EN = 24;     // E0
 
 const uint8_t BTN_XRIGHT = 42, BTN_XLEFT = 40, BTN_YUP = 64, BTN_YDOWN = 44;
-const uint8_t BTN_DOWN = 59;                          // Start-Taster
-const uint8_t BTN_RESET = 1;                          // Reset-Taster zwischen Pin 1 und GND
-const uint8_t MODE_LED = 13;                          // LED auf dem Mega-Board: an = Betriebsart 2
+const uint8_t BTN_START  = 59;                        // Greif-/Start-Taster
+const uint8_t BTN_RESET  = 1;                         // Reset-Taster zwischen Pin 1 und GND
+const uint8_t MODE_LED   = 13;                        // LED "L" auf dem Mega: an = Betriebsart 2
 
-const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;
-const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;
-const uint8_t Y_LI_MIN_ENDSTOP = 66, Y_LI_MAX_ENDSTOP = 65;
-const uint8_t Z_ENDSTOP = 18;
-// Greifer-Endschalter "Kralle zu": RAMPS-Anschluss Z-Max (Pin 19), gegen GND.
-const uint8_t K_ENDSTOP = 19;
-const bool K_ENDSTOP_NC = false;  // true = Oeffner (NC), false = Schliesser (NO)
+// Endschalter, alle zwischen Pin und GND (interner Pullup)
+const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;  // Oeffner (NC)
+const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;  // Schliesser (NO)
+const uint8_t Y_LI_MIN_ENDSTOP = 66, Y_LI_MAX_ENDSTOP = 65;  // Schliesser (NO)
+const uint8_t Z_ENDSTOP = 18;                         // Schliesser (NO), Z oben
+const uint8_t K_ENDSTOP = 19;                         // Schliesser (NO), Kralle zu (Z-Max-Anschluss)
 
-// ---- MOTOREN ----
+// ---- Motoren ----
 const int STEPS_PER_REV = 200;
-// setSpeed() erwartet U/min * 10 (MobaTools), K läuft über setSpeedSteps() in Schritten pro 10 s.
-const int X_SPEED = 2500, Y_SPEED = 2500, Z_SPEED = 1000;
-const uint16_t K_SPEED_STEPS = 2000;                  // Schritte/s (MobaTools-Maximum auf AVR: 2500)
+const int X_SPEED = 2500, Y_SPEED = 2500, Z_SPEED = 1000;   // MobaTools setSpeed(): U/min * 10
+const uint16_t K_SPEED = 2000;                        // Kralle in Schritten/s (Maximum auf AVR: 2500)
 
-MoToStepper stepX(STEPS_PER_REV, STEPDIR);
-MoToStepper stepY(STEPS_PER_REV, STEPDIR);
-MoToStepper stepZ(STEPS_PER_REV, STEPDIR);
-MoToStepper stepK(STEPS_PER_REV, STEPDIR);
-
-// Greiferrichtung: an K_DIR LOW = öffnen, HIGH = schließen (wie im Originalprogramm).
+// Richtungen: falls ein Motor verkehrt herum faehrt, hier das Vorzeichen tauschen.
 // MobaTools: rotate(1) setzt DIR auf LOW, rotate(-1) auf HIGH.
-const int K_OPEN_DIR = 1, K_CLOSE_DIR = -1;           // falls verkehrt herum: Vorzeichen tauschen
+const int8_t X_HOME_DIR = -1;                         // Richtung X-Min (Auswurf)
+const int8_t Y_HOME_DIR = 1;                          // Richtung Y-Max (Auswurf)
+const int8_t Z_UP_DIR   = -1;
+const int8_t K_OPEN_DIR = 1, K_CLOSE_DIR = -1;        // an K_DIR: LOW = auf, HIGH = zu
 
-// ---- ZEITEN (ms) ----
+// ---- Zeiten (ms) ----
 const unsigned long Z_DROP_TIME      = 3500;
 const unsigned long K_CLOSE_TIME     = 7000;
 const unsigned long Z_STABILIZE_TIME = 300;
 const unsigned long Z_PULL_UP_TIME   = 8000;          // danach weiter, auch ohne Endschalter
 const unsigned long K_OPEN_TIME      = 4000;
 const unsigned long FINAL_WAIT_TIME  = 1000;
-// Sicherheits-Timeouts: länger als die längste echte Fahrt, an der Maschine prüfen.
-const unsigned long Z_INIT_TIMEOUT   = 15000;
-const unsigned long HOME_TIMEOUT     = 20000;
-const unsigned long K_HOME_TIMEOUT   = 10000;         // Kralle muss so schnell am Endschalter sein
-// Betriebsart 2: Kralle gibt beim Hochziehen langsam nach.
+const unsigned long DEBOUNCE_TIME    = 50;            // Entprellzeit fuer Taster
+
+// Sicherheits-Timeouts: laenger als die laengste echte Fahrt, an der Maschine pruefen.
+const unsigned long Z_INIT_TIMEOUT = 15000;
+const unsigned long K_INIT_TIMEOUT = 10000;
+const unsigned long HOME_TIMEOUT   = 20000;
+
+// ---- Betriebsart 2 ----
+// Die Kralle gibt kurz nach Beginn des Hochziehens langsam nach.
 // Umschalten: Reset-Taster gedrueckt halten und dabei 2x den Start-Taster druecken.
 // Nach dem Einschalten ist immer Betriebsart 1 (normal) aktiv.
 const unsigned long K_RELAX_DELAY = 300;              // ms nach Beginn des Hochziehens
-const uint16_t K_RELAX_SPEED      = 150;              // Schritte/s (langsam)
-const long K_RELAX_STEPS          = 3000;             // max. Schritte Richtung auf
-const unsigned long RESET_DEBOUNCE   = 50;            // Reset-Taster so lange gedrueckt halten
+const uint16_t K_RELAX_SPEED      = 400;              // Schritte/s (normal: K_SPEED)
+const long K_RELAX_STEPS          = 3000;             // so weit geht sie hoechstens auf
 
-enum State { Z_PULLUP_INIT, K_HOME_CLOSE, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
-             XY_RETURN_TO_HOME, K_OPEN, FINAL_WAIT, ERROR_STOP };
-State state = Z_PULLUP_INIT;
+// ============================================================================
+// ZUSTAND
+// ============================================================================
+
+MoToStepper stepX(STEPS_PER_REV, STEPDIR);
+MoToStepper stepY(STEPS_PER_REV, STEPDIR);
+MoToStepper stepZ(STEPS_PER_REV, STEPDIR);
+MoToStepper stepK(STEPS_PER_REV, STEPDIR);
+
+enum State { Z_HOME, K_HOME, XY_HOME, IDLE,
+             Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP, XY_RETURN, K_OPEN, FINAL_WAIT,
+             ERROR_STOP };
+State state;
 unsigned long stateStart = 0;
-bool lastDown = true;                                  // erst nach Loslassen startbar
-unsigned long lastDownChange = 0;
-unsigned long resetLowSince = 0;                       // seit wann der Reset-Taster gedrueckt ist
-bool resetDone = false;                                // pro Tastendruck nur einmal ausloesen
+
 bool relaxMode = false;                                // Betriebsart 2 aktiv
-bool modeBtnRaw = false, modeBtnStable = false;        // Start-Taster, entprellt fuer Umschaltung
-unsigned long modeBtnChange = 0;
-uint8_t modeBtnCount = 0;
-
+bool relaxStarted = false;                             // Kralle gibt in diesem Spielzug nach
 unsigned long liftStart = 0;                           // Beginn des Hochziehens
-bool relaxStarted = false;
 unsigned long kOpenTime = K_OPEN_TIME;                 // Oeffnungszeit fuer diesen Spielzug
+uint8_t modePresses = 0;                               // Start-Druecke waehrend Reset gehalten
 
-// Kralle auf Ausgabeposition oeffnen. Hat sie vorher schon nachgegeben, wird die
-// Oeffnungszeit um diese Schritte verkuerzt, damit sie wieder in der Normalposition endet.
-void startOpenK() {
-  long done = relaxStarted ? labs(stepK.readSteps()) : 0;
-  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
-  kOpenTime = K_OPEN_TIME - (unsigned long)(done * 1000L / K_SPEED_STEPS);
-  stepK.rotate(K_OPEN_DIR);
-}
+// Entprellter Taster (gegen GND, interner Pullup). update() liefert true beim Druecken.
+struct Button {
+  uint8_t pin;
+  bool raw, held;
+  unsigned long changed;
+  void begin(uint8_t p) {
+    pin = p;
+    pinMode(pin, INPUT_PULLUP);
+    raw = held = (digitalRead(pin) == LOW);            // beim Start gedrueckt = erst loslassen
+    changed = millis();
+  }
+  bool update() {
+    bool now = (digitalRead(pin) == LOW);
+    if (now != raw) { raw = now; changed = millis(); }
+    if (raw != held && millis() - changed >= DEBOUNCE_TIME) {
+      held = raw;
+      return held;
+    }
+    return false;
+  }
+};
+Button startBtn;
+#if !DEBUG_SERIAL
+Button resetBtn;
+#endif
+
+// ============================================================================
+// HILFSFUNKTIONEN
+// ============================================================================
 
 bool low(uint8_t pin) { return digitalRead(pin) == LOW; }
 
@@ -103,7 +136,10 @@ void enter(State s) {
 
 void stopXY() { stepX.rotate(0); stepY.rotate(0); }
 
-// Fehler: alles anhalten, Z und Greifer bleiben bestromt (nichts fällt herunter). Reset nötig.
+void kPower(bool on) { digitalWrite(K_EN, on ? LOW : HIGH); }
+
+// Fehler: alles anhalten, Z und Kralle bleiben bestromt (nichts faellt herunter).
+// Weiter geht es mit dem Reset-Taster.
 void fail(const char *msg) {
   stopXY();
   stepZ.rotate(0);
@@ -114,73 +150,63 @@ void fail(const char *msg) {
   enter(ERROR_STOP);
 }
 
-// Joystick-Richtung, gesperrt in Richtung eines ausgelösten Endschalters.
-int jog(bool plusBtn, bool minusBtn, bool minHit, bool maxHit) {
-  int d = (int)plusBtn - (int)minusBtn;
+// Joystick-Richtung, gesperrt in Richtung eines ausgeloesten Endschalters.
+int8_t jog(bool plusBtn, bool minusBtn, bool minHit, bool maxHit) {
+  int8_t d = (int8_t)plusBtn - (int8_t)minusBtn;
   if ((d > 0 && maxHit) || (d < 0 && minHit)) return 0;
   return d;
 }
 
-// Reset-Taster: true genau einmal pro Druck, wenn er RESET_DEBOUNCE ms gedrueckt ist.
-bool resetPressed() {
-  if (!low(BTN_RESET)) { resetLowSince = 0; resetDone = false; return false; }
-  if (resetLowSince == 0) resetLowSince = millis() | 1;
-  if (!resetDone && millis() - resetLowSince >= RESET_DEBOUNCE) { resetDone = true; return true; }
-  return false;
-}
-
-// Alles zuruecksetzen und wie nach dem Einschalten neu referenzieren:
-// Motoren stoppen, Z faehrt hoch, danach X/Y in die Home-Position, dann bereit.
-void doReset() {
+// Alles anhalten und neu referenzieren (wie nach dem Einschalten).
+void startHoming() {
   stopXY();
-  stepZ.rotate(0);
   stepK.rotate(0);
-  digitalWrite(Z_EN, LOW);                             // Z halten, Greifer faellt nicht
-  digitalWrite(K_EN, HIGH);                            // Greifer stromlos (wie nach dem Einschalten)
-  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
+  stepK.setSpeedSteps(K_SPEED * 10);
   relaxStarted = false;
-  lastDown = true;                                     // Start erst nach Loslassen
-  lastDownChange = millis();
-  LOGLN("RESET -> Z hoch, dann X/Y Home");
-  enter(Z_PULLUP_INIT);
+  digitalWrite(Z_EN, LOW);                             // Z halten, nichts faellt herunter
+  stepZ.rotate(Z_UP_DIR);
+  LOGLN("Homing: Z hoch");
+  enter(Z_HOME);
 }
 
-// Waehrend der Reset-Taster gehalten wird: 2x Start-Taster = Betriebsart umschalten.
-void updateMode() {
-  bool raw = low(BTN_DOWN);
-  if (raw != modeBtnRaw) { modeBtnRaw = raw; modeBtnChange = millis(); }
-  bool resetHeld = resetDone && low(BTN_RESET);
-  if (!resetHeld) modeBtnCount = 0;
-  if (modeBtnRaw != modeBtnStable && millis() - modeBtnChange >= 50) {
-    modeBtnStable = modeBtnRaw;
-    if (modeBtnStable && resetHeld && ++modeBtnCount >= 2) {
-      relaxMode = !relaxMode;
-      modeBtnCount = 0;
-      digitalWrite(MODE_LED, relaxMode ? HIGH : LOW);
-    }
-  }
+// Kralle am Auswurf oeffnen. Hat sie vorher schon nachgegeben, wird die Zeit um
+// diese Schritte verkuerzt, damit sie in derselben Position endet wie sonst auch.
+void startOpenK() {
+  long done = relaxStarted ? labs(stepK.readSteps()) : 0;
+  stepK.setSpeedSteps(K_SPEED * 10);
+  unsigned long saved = (unsigned long)(done * 1000L / K_SPEED);
+  kOpenTime = saved < K_OPEN_TIME ? K_OPEN_TIME - saved : 0;
+  kPower(true);
+  stepK.rotate(K_OPEN_DIR);
 }
+
+// ============================================================================
+// SETUP
+// ============================================================================
 
 void setup() {
-  pinMode(MODE_LED, OUTPUT);
-  digitalWrite(MODE_LED, LOW);
 #if DEBUG_SERIAL
   Serial.begin(115200);
-#else
-  pinMode(BTN_RESET, INPUT_PULLUP);                    // UART bleibt aus, Pin 1 = Reset-Taster
 #endif
   LOGLN("\n=== Greifautomat startet ===");
+
+  pinMode(MODE_LED, OUTPUT);
+  digitalWrite(MODE_LED, LOW);
 
   pinMode(X_EN, OUTPUT); pinMode(Y_EN, OUTPUT); pinMode(Z_EN, OUTPUT); pinMode(K_EN, OUTPUT);
   digitalWrite(X_EN, LOW);
   digitalWrite(Y_EN, LOW);
   digitalWrite(Z_EN, LOW);
-  digitalWrite(K_EN, HIGH);                            // Greifer erst beim Benutzen bestromen
+  kPower(false);                                       // Kralle erst beim Benutzen bestromen
 
-  const uint8_t inputs[] = { BTN_XRIGHT, BTN_XLEFT, BTN_YUP, BTN_YDOWN, BTN_DOWN,
+  const uint8_t inputs[] = { BTN_XRIGHT, BTN_XLEFT, BTN_YUP, BTN_YDOWN,
                              X_MIN_ENDSTOP, X_MAX_ENDSTOP, Y_RE_MIN_ENDSTOP, Y_RE_MAX_ENDSTOP,
                              Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP, K_ENDSTOP };
   for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
+  startBtn.begin(BTN_START);
+#if !DEBUG_SERIAL
+  resetBtn.begin(BTN_RESET);                           // UART bleibt aus, Pin 1 = Reset-Taster
+#endif
 
   stepX.attach(X_STEP, X_DIR);
   stepY.attach(Y_STEP, Y_DIR);
@@ -189,123 +215,147 @@ void setup() {
   stepX.setSpeed(X_SPEED);
   stepY.setSpeed(Y_SPEED);
   stepZ.setSpeed(Z_SPEED);
-  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
+  stepK.setSpeedSteps(K_SPEED * 10);
 
-  enter(Z_PULLUP_INIT);
-  LOGLN("Z faehrt nach oben...");
+  startHoming();
 }
 
+// ============================================================================
+// LOOP
+// ============================================================================
+
 void loop() {
+  // ---- Taster ----
+  bool startPressed = startBtn.update();
+  bool resetHeld = false;
 #if !DEBUG_SERIAL
-  if (resetPressed()) { doReset(); return; }           // Reset hat Vorrang, auch aus ERROR_STOP
-  updateMode();
+  if (resetBtn.update()) {                             // Reset hat Vorrang, auch aus ERROR_STOP
+    modePresses = 0;
+    startHoming();
+    return;
+  }
+  resetHeld = resetBtn.held;
+  if (!resetHeld) {
+    modePresses = 0;
+  } else if (startPressed) {                           // Reset gehalten + 2x Start = Betriebsart wechseln
+    startPressed = false;                              // startet kein Spiel
+    if (++modePresses >= 2) {
+      modePresses = 0;
+      relaxMode = !relaxMode;
+      digitalWrite(MODE_LED, relaxMode ? HIGH : LOW);
+    }
+  }
 #endif
 
-  // X-Endschalter sind Öffner: ausgelöst (oder Kabel ab) = HIGH
-  bool xMin = !low(X_MIN_ENDSTOP), xMax = !low(X_MAX_ENDSTOP);
+  // ---- Endschalter ----
+  bool xMin = !low(X_MIN_ENDSTOP), xMax = !low(X_MAX_ENDSTOP);   // Oeffner: ausgeloest = HIGH
   bool yMin = low(Y_RE_MIN_ENDSTOP) || low(Y_LI_MIN_ENDSTOP);
   bool yMax = low(Y_RE_MAX_ENDSTOP) || low(Y_LI_MAX_ENDSTOP);
   bool zTop = low(Z_ENDSTOP);
-  bool kClosed = K_ENDSTOP_NC ? !low(K_ENDSTOP) : low(K_ENDSTOP);
+  bool kClosed = low(K_ENDSTOP);
   unsigned long t = millis() - stateStart;
 
-  // Betriebsart 2: kurz nach Beginn des Hochziehens gibt die Kralle langsam nach
-  if ((state == Z_PULL_UP || state == XY_RETURN_TO_HOME) && !relaxStarted &&
-      millis() - liftStart >= K_RELAX_DELAY && relaxMode) {
+  // ---- Betriebsart 2: kurz nach Beginn des Hochziehens gibt die Kralle langsam nach ----
+  if (relaxMode && !relaxStarted && (state == Z_PULL_UP || state == XY_RETURN) &&
+      millis() - liftStart >= K_RELAX_DELAY) {
     relaxStarted = true;
     stepK.setZero();
     stepK.setSpeedSteps(K_RELAX_SPEED * 10);
     stepK.doSteps((long)K_OPEN_DIR * K_RELAX_STEPS);
   }
 
-  // Start-Taster: Flanke + 200 ms Entprellung
-  bool down = low(BTN_DOWN);
-  bool startPressed = false;
-  if (down != lastDown && millis() - lastDownChange > 200) {
-    lastDownChange = millis();
-    startPressed = down;
-    lastDown = down;
-  }
-
+  // ---- Ablauf ----
   switch (state) {
-    case Z_PULLUP_INIT:
-      stepZ.rotate(-1);
+    // -- Homing nach Einschalten / Reset --
+    case Z_HOME:
       if (zTop) {
         stepZ.rotate(0);
-        LOGLN("Z oben -> Kralle schliessen bis Endschalter");
-        digitalWrite(K_EN, LOW);
-        stepK.rotate(kClosed ? 0 : K_CLOSE_DIR);
-        enter(K_HOME_CLOSE);
-      }
-      else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter beim Start nicht erreicht");
+        LOGLN("Homing: Kralle zu");
+        kPower(true);
+        stepK.rotate(K_CLOSE_DIR);
+        enter(K_HOME);
+      } else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter nicht erreicht");
       break;
 
-    case K_HOME_CLOSE:                                 // Kralle zu bis zum Endschalter, dann X/Y Home
+    case K_HOME:
       if (kClosed) {
         stepK.rotate(0);
-        digitalWrite(K_EN, HIGH);
-        LOGLN("Kralle zu -> X/Y Home");
-        enter(XY_HOME_INIT);
-      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Endschalter nicht erreicht");
+        kPower(false);
+        LOGLN("Homing: X/Y");
+        enter(XY_HOME);
+      } else if (t > K_INIT_TIMEOUT) fail("Kralle hat Endschalter nicht erreicht");
       break;
 
-    case XY_HOME_INIT:                                 // nach Einschalten/Reset: X/Y in Home-Position
-      stepX.rotate(xMin ? 0 : -1);
-      stepY.rotate(yMax ? 0 : 1);
-      if (xMin && yMax) { stopXY(); LOGLN("Home erreicht -> bereit"); enter(IDLE); }
-      else if (t > HOME_TIMEOUT) fail("Home-Position beim Start nicht erreicht");
+    case XY_HOME:
+      stepX.rotate(xMin ? 0 : X_HOME_DIR);
+      stepY.rotate(yMax ? 0 : Y_HOME_DIR);
+      if (xMin && yMax) { stopXY(); LOGLN("bereit"); enter(IDLE); }
+      else if (t > HOME_TIMEOUT) fail("Home-Position nicht erreicht");
       break;
 
+    // -- Spielen --
     case IDLE:
       stepX.rotate(jog(low(BTN_XRIGHT), low(BTN_XLEFT), xMin, xMax));
       stepY.rotate(jog(low(BTN_YUP), low(BTN_YDOWN), yMin, yMax));
-      if (startPressed) { stopXY(); LOGLN("Start!"); enter(Z_DROP); }
+      if (startPressed && !resetHeld) {
+        stopXY();
+        relaxStarted = false;
+        digitalWrite(Z_EN, HIGH);                      // Z frei: Kralle faellt durch Eigengewicht
+        LOGLN("Start!");
+        enter(Z_DROP);
+      }
       break;
 
     case Z_DROP:
-      relaxStarted = false;
-      digitalWrite(Z_EN, HIGH);                        // Z frei: Greifer fällt durch Eigengewicht
       if (t >= Z_DROP_TIME) {
         digitalWrite(Z_EN, LOW);
-        digitalWrite(K_EN, LOW);
+        kPower(true);
         stepK.rotate(K_CLOSE_DIR);
         enter(K_CLOSE);
       }
       break;
 
     case K_CLOSE:
-      if (kClosed) stepK.rotate(0);                    // ganz zu (kein Preis): nicht gegen den Anschlag druecken
-      if (t >= K_CLOSE_TIME) { stepK.rotate(0); enter(Z_STABILIZE); }  // K bleibt bestromt = hält fest
+      if (kClosed) stepK.rotate(0);                    // ganz zu (kein Preis): nicht gegen den Anschlag
+      if (t >= K_CLOSE_TIME) { stepK.rotate(0); enter(Z_STABILIZE); }  // bleibt bestromt = haelt fest
       break;
 
     case Z_STABILIZE:
-      if (t >= Z_STABILIZE_TIME) { stepZ.rotate(-1); liftStart = millis(); enter(Z_PULL_UP); }
+      if (t >= Z_STABILIZE_TIME) {
+        stepZ.rotate(Z_UP_DIR);
+        liftStart = millis();
+        enter(Z_PULL_UP);
+      }
       break;
 
     case Z_PULL_UP:
       if (zTop || t >= Z_PULL_UP_TIME) {
         stepZ.rotate(0);
-        LOGLN(zTop ? "Z oben" : "Z: Zeit abgelaufen, Endschalter nicht erreicht");
-        enter(XY_RETURN_TO_HOME);
+        LOGLN(zTop ? "Z oben" : "Z: Zeit abgelaufen");
+        enter(XY_RETURN);
       }
       break;
 
-    case XY_RETURN_TO_HOME:
-      stepX.rotate(xMin ? 0 : -1);
-      stepY.rotate(yMax ? 0 : 1);
+    case XY_RETURN:
+      stepX.rotate(xMin ? 0 : X_HOME_DIR);
+      stepY.rotate(yMax ? 0 : Y_HOME_DIR);
       if (xMin && yMax) {
         stopXY();
         startOpenK();
         enter(K_OPEN);
-      } else if (t > HOME_TIMEOUT) fail("Ausgabeposition nicht erreicht");
+      } else if (t > HOME_TIMEOUT) fail("Auswurf nicht erreicht");
       break;
 
     case K_OPEN:
-      if (t >= kOpenTime) { stepK.rotate(0); digitalWrite(K_EN, HIGH); enter(FINAL_WAIT); }
+      if (t >= kOpenTime) {
+        stepK.rotate(0);
+        kPower(false);
+        enter(FINAL_WAIT);
+      }
       break;
 
     case FINAL_WAIT:
-      if (t >= FINAL_WAIT_TIME) { LOGLN("Fertig -> bereit"); enter(IDLE); }
+      if (t >= FINAL_WAIT_TIME) { LOGLN("bereit"); enter(IDLE); }
       break;
 
     case ERROR_STOP:
