@@ -285,6 +285,7 @@ void loop() {
       break;
 
     case K_CLOSE:
+      if (kClosed) stepK.rotate(0);                    // ganz zu (kein Preis): nicht gegen den Anschlag druecken
       if (t >= K_CLOSE_TIME) { stepK.rotate(0); enter(Z_STABILIZE); }  // K bleibt bestromt = hält fest
       break;
 
