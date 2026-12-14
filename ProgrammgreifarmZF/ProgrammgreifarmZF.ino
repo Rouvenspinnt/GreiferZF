@@ -2,6 +2,19 @@
 // Steckplätze: X, Y, Z, E0 (= Greifer K). Enable-Pins: LOW = Motor an.
 #include <MobaTools.h>
 
+// ---- SERIELLE AUSGABE ----
+// Pin 1 (TX0) ist der Sendepin der seriellen Schnittstelle und wird hier fuer
+// den Reset-Taster benutzt. Deshalb ist die Ausgabe standardmaessig aus (0).
+// Zum Fehlersuchen am PC auf 1 stellen - dann geht der Reset-Taster nicht.
+#define DEBUG_SERIAL 0
+#if DEBUG_SERIAL
+  #define LOG(x)   Serial.print(x)
+  #define LOGLN(x) Serial.println(x)
+#else
+  #define LOG(x)
+  #define LOGLN(x)
+#endif
+
 // ---- PINS (RAMPS 1.5) ----
 const uint8_t X_STEP = 54, X_DIR = 55, X_EN = 38;
 const uint8_t Y_STEP = 60, Y_DIR = 61, Y_EN = 56;
@@ -10,6 +23,7 @@ const uint8_t K_STEP = 26, K_DIR = 28, K_EN = 24;   // E0
 
 const uint8_t BTN_XRIGHT = 42, BTN_XLEFT = 40, BTN_YUP = 64, BTN_YDOWN = 44;
 const uint8_t BTN_DOWN = 59;                          // Start-Taster
+const uint8_t BTN_RESET = 1;                          // Reset-Taster zwischen Pin 1 und GND
 
 const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;
 const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;
@@ -41,13 +55,16 @@ const unsigned long FINAL_WAIT_TIME  = 1000;
 // Sicherheits-Timeouts: länger als die längste echte Fahrt, an der Maschine prüfen.
 const unsigned long Z_INIT_TIMEOUT   = 15000;
 const unsigned long HOME_TIMEOUT     = 20000;
+const unsigned long RESET_DEBOUNCE   = 50;            // Reset-Taster so lange gedrueckt halten
 
-enum State { Z_PULLUP_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
+enum State { Z_PULLUP_INIT, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
              XY_RETURN_TO_HOME, K_OPEN, FINAL_WAIT, ERROR_STOP };
 State state = Z_PULLUP_INIT;
 unsigned long stateStart = 0;
 bool lastDown = true;                                  // erst nach Loslassen startbar
 unsigned long lastDownChange = 0;
+unsigned long resetLowSince = 0;                       // seit wann der Reset-Taster gedrueckt ist
+bool resetDone = false;                                // pro Tastendruck nur einmal ausloesen
 
 bool low(uint8_t pin) { return digitalRead(pin) == LOW; }
 
@@ -64,8 +81,8 @@ void fail(const char *msg) {
   stepZ.rotate(0);
   stepK.rotate(0);
   digitalWrite(Z_EN, LOW);
-  Serial.print("FEHLER: ");
-  Serial.println(msg);
+  LOG("FEHLER: ");
+  LOGLN(msg);
   enter(ERROR_STOP);
 }
 
@@ -76,9 +93,35 @@ int jog(bool plusBtn, bool minusBtn, bool minHit, bool maxHit) {
   return d;
 }
 
+// Reset-Taster: true genau einmal pro Druck, wenn er RESET_DEBOUNCE ms gedrueckt ist.
+bool resetPressed() {
+  if (!low(BTN_RESET)) { resetLowSince = 0; resetDone = false; return false; }
+  if (resetLowSince == 0) resetLowSince = millis() | 1;
+  if (!resetDone && millis() - resetLowSince >= RESET_DEBOUNCE) { resetDone = true; return true; }
+  return false;
+}
+
+// Alles zuruecksetzen und wie nach dem Einschalten neu referenzieren:
+// Motoren stoppen, Z faehrt hoch, danach X/Y in die Home-Position, dann bereit.
+void doReset() {
+  stopXY();
+  stepZ.rotate(0);
+  stepK.rotate(0);
+  digitalWrite(Z_EN, LOW);                             // Z halten, Greifer faellt nicht
+  digitalWrite(K_EN, HIGH);                            // Greifer stromlos (wie nach dem Einschalten)
+  lastDown = true;                                     // Start erst nach Loslassen
+  lastDownChange = millis();
+  LOGLN("RESET -> Z hoch, dann X/Y Home");
+  enter(Z_PULLUP_INIT);
+}
+
 void setup() {
+#if DEBUG_SERIAL
   Serial.begin(115200);
-  Serial.println("\n=== Greifautomat startet ===");
+#else
+  pinMode(BTN_RESET, INPUT_PULLUP);                    // UART bleibt aus, Pin 1 = Reset-Taster
+#endif
+  LOGLN("\n=== Greifautomat startet ===");
 
   pinMode(X_EN, OUTPUT); pinMode(Y_EN, OUTPUT); pinMode(Z_EN, OUTPUT); pinMode(K_EN, OUTPUT);
   digitalWrite(X_EN, LOW);
@@ -101,10 +144,14 @@ void setup() {
   stepK.setSpeedSteps(K_SPEED_STEPS * 10);
 
   enter(Z_PULLUP_INIT);
-  Serial.println("Z faehrt nach oben...");
+  LOGLN("Z faehrt nach oben...");
 }
 
 void loop() {
+#if !DEBUG_SERIAL
+  if (resetPressed()) { doReset(); return; }           // Reset hat Vorrang, auch aus ERROR_STOP
+#endif
+
   // X-Endschalter sind Öffner: ausgelöst (oder Kabel ab) = HIGH
   bool xMin = !low(X_MIN_ENDSTOP), xMax = !low(X_MAX_ENDSTOP);
   bool yMin = low(Y_RE_MIN_ENDSTOP) || low(Y_LI_MIN_ENDSTOP);
@@ -124,14 +171,21 @@ void loop() {
   switch (state) {
     case Z_PULLUP_INIT:
       stepZ.rotate(-1);
-      if (zTop) { stepZ.rotate(0); Serial.println("Z oben -> bereit"); enter(IDLE); }
+      if (zTop) { stepZ.rotate(0); LOGLN("Z oben -> X/Y Home"); enter(XY_HOME_INIT); }
       else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter beim Start nicht erreicht");
+      break;
+
+    case XY_HOME_INIT:                                 // nach Einschalten/Reset: X/Y in Home-Position
+      stepX.rotate(xMin ? 0 : -1);
+      stepY.rotate(yMax ? 0 : 1);
+      if (xMin && yMax) { stopXY(); LOGLN("Home erreicht -> bereit"); enter(IDLE); }
+      else if (t > HOME_TIMEOUT) fail("Home-Position beim Start nicht erreicht");
       break;
 
     case IDLE:
       stepX.rotate(jog(low(BTN_XRIGHT), low(BTN_XLEFT), xMin, xMax));
       stepY.rotate(jog(low(BTN_YUP), low(BTN_YDOWN), yMin, yMax));
-      if (startPressed) { stopXY(); Serial.println("Start!"); enter(Z_DROP); }
+      if (startPressed) { stopXY(); LOGLN("Start!"); enter(Z_DROP); }
       break;
 
     case Z_DROP:
@@ -155,7 +209,7 @@ void loop() {
     case Z_PULL_UP:
       if (zTop || t >= Z_PULL_UP_TIME) {
         stepZ.rotate(0);
-        Serial.println(zTop ? "Z oben" : "Z: Zeit abgelaufen, Endschalter nicht erreicht");
+        LOGLN(zTop ? "Z oben" : "Z: Zeit abgelaufen, Endschalter nicht erreicht");
         enter(XY_RETURN_TO_HOME);
       }
       break;
@@ -175,10 +229,10 @@ void loop() {
       break;
 
     case FINAL_WAIT:
-      if (t >= FINAL_WAIT_TIME) { Serial.println("Fertig -> bereit"); enter(IDLE); }
+      if (t >= FINAL_WAIT_TIME) { LOGLN("Fertig -> bereit"); enter(IDLE); }
       break;
 
     case ERROR_STOP:
-      break;                                           // bleibt stehen bis Reset
+      break;                                           // bleibt stehen bis Reset-Taster
   }
 }
