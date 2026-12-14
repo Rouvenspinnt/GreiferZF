@@ -1,0 +1,184 @@
+// Greifautomat – Arduino Mega 2560 + RAMPS 1.5
+// Steckplätze: X, Y, Z, E0 (= Greifer K). Enable-Pins: LOW = Motor an.
+#include <MobaTools.h>
+
+// ---- PINS (RAMPS 1.5) ----
+const uint8_t X_STEP = 54, X_DIR = 55, X_EN = 38;
+const uint8_t Y_STEP = 60, Y_DIR = 61, Y_EN = 56;
+const uint8_t Z_STEP = 46, Z_DIR = 48, Z_EN = 62;
+const uint8_t K_STEP = 26, K_DIR = 28, K_EN = 24;   // E0
+
+const uint8_t BTN_XRIGHT = 42, BTN_XLEFT = 40, BTN_YUP = 64, BTN_YDOWN = 44;
+const uint8_t BTN_DOWN = 59;                          // Start-Taster
+
+const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;
+const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;
+const uint8_t Y_LI_MIN_ENDSTOP = 66, Y_LI_MAX_ENDSTOP = 65;
+const uint8_t Z_ENDSTOP = 18;
+
+// ---- MOTOREN ----
+const int STEPS_PER_REV = 200;
+// setSpeed() erwartet U/min * 10 (MobaTools), K läuft über setSpeedSteps() in Schritten pro 10 s.
+const int X_SPEED = 2500, Y_SPEED = 2500, Z_SPEED = 1000;
+const uint16_t K_SPEED_STEPS = 2000;                  // Schritte/s (MobaTools-Maximum auf AVR: 2500)
+
+MoToStepper stepX(STEPS_PER_REV, STEPDIR);
+MoToStepper stepY(STEPS_PER_REV, STEPDIR);
+MoToStepper stepZ(STEPS_PER_REV, STEPDIR);
+MoToStepper stepK(STEPS_PER_REV, STEPDIR);
+
+// Greiferrichtung: an K_DIR LOW = öffnen, HIGH = schließen (wie im Originalprogramm).
+// MobaTools: rotate(1) setzt DIR auf LOW, rotate(-1) auf HIGH.
+const int K_OPEN_DIR = 1, K_CLOSE_DIR = -1;           // falls verkehrt herum: Vorzeichen tauschen
+
+// ---- ZEITEN (ms) ----
+const unsigned long Z_DROP_TIME      = 3500;
+const unsigned long K_CLOSE_TIME     = 7000;
+const unsigned long Z_STABILIZE_TIME = 300;
+const unsigned long Z_PULL_UP_TIME   = 8000;          // danach weiter, auch ohne Endschalter
+const unsigned long K_OPEN_TIME      = 4000;
+const unsigned long FINAL_WAIT_TIME  = 1000;
+// Sicherheits-Timeouts: länger als die längste echte Fahrt, an der Maschine prüfen.
+const unsigned long Z_INIT_TIMEOUT   = 15000;
+const unsigned long HOME_TIMEOUT     = 20000;
+
+enum State { Z_PULLUP_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
+             XY_RETURN_TO_HOME, K_OPEN, FINAL_WAIT, ERROR_STOP };
+State state = Z_PULLUP_INIT;
+unsigned long stateStart = 0;
+bool lastDown = true;                                  // erst nach Loslassen startbar
+unsigned long lastDownChange = 0;
+
+bool low(uint8_t pin) { return digitalRead(pin) == LOW; }
+
+void enter(State s) {
+  state = s;
+  stateStart = millis();
+}
+
+void stopXY() { stepX.rotate(0); stepY.rotate(0); }
+
+// Fehler: alles anhalten, Z und Greifer bleiben bestromt (nichts fällt herunter). Reset nötig.
+void fail(const char *msg) {
+  stopXY();
+  stepZ.rotate(0);
+  stepK.rotate(0);
+  digitalWrite(Z_EN, LOW);
+  Serial.print("FEHLER: ");
+  Serial.println(msg);
+  enter(ERROR_STOP);
+}
+
+// Joystick-Richtung, gesperrt in Richtung eines ausgelösten Endschalters.
+int jog(bool plusBtn, bool minusBtn, bool minHit, bool maxHit) {
+  int d = (int)plusBtn - (int)minusBtn;
+  if ((d > 0 && maxHit) || (d < 0 && minHit)) return 0;
+  return d;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== Greifautomat startet ===");
+
+  pinMode(X_EN, OUTPUT); pinMode(Y_EN, OUTPUT); pinMode(Z_EN, OUTPUT); pinMode(K_EN, OUTPUT);
+  digitalWrite(X_EN, LOW);
+  digitalWrite(Y_EN, LOW);
+  digitalWrite(Z_EN, LOW);
+  digitalWrite(K_EN, HIGH);                            // Greifer erst beim Benutzen bestromen
+
+  const uint8_t inputs[] = { BTN_XRIGHT, BTN_XLEFT, BTN_YUP, BTN_YDOWN, BTN_DOWN,
+                             X_MIN_ENDSTOP, X_MAX_ENDSTOP, Y_RE_MIN_ENDSTOP, Y_RE_MAX_ENDSTOP,
+                             Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP };
+  for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
+
+  stepX.attach(X_STEP, X_DIR);
+  stepY.attach(Y_STEP, Y_DIR);
+  stepZ.attach(Z_STEP, Z_DIR);
+  stepK.attach(K_STEP, K_DIR);
+  stepX.setSpeed(X_SPEED);
+  stepY.setSpeed(Y_SPEED);
+  stepZ.setSpeed(Z_SPEED);
+  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
+
+  enter(Z_PULLUP_INIT);
+  Serial.println("Z faehrt nach oben...");
+}
+
+void loop() {
+  // X-Endschalter sind Öffner: ausgelöst (oder Kabel ab) = HIGH
+  bool xMin = !low(X_MIN_ENDSTOP), xMax = !low(X_MAX_ENDSTOP);
+  bool yMin = low(Y_RE_MIN_ENDSTOP) || low(Y_LI_MIN_ENDSTOP);
+  bool yMax = low(Y_RE_MAX_ENDSTOP) || low(Y_LI_MAX_ENDSTOP);
+  bool zTop = low(Z_ENDSTOP);
+  unsigned long t = millis() - stateStart;
+
+  // Start-Taster: Flanke + 200 ms Entprellung
+  bool down = low(BTN_DOWN);
+  bool startPressed = false;
+  if (down != lastDown && millis() - lastDownChange > 200) {
+    lastDownChange = millis();
+    startPressed = down;
+    lastDown = down;
+  }
+
+  switch (state) {
+    case Z_PULLUP_INIT:
+      stepZ.rotate(-1);
+      if (zTop) { stepZ.rotate(0); Serial.println("Z oben -> bereit"); enter(IDLE); }
+      else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter beim Start nicht erreicht");
+      break;
+
+    case IDLE:
+      stepX.rotate(jog(low(BTN_XRIGHT), low(BTN_XLEFT), xMin, xMax));
+      stepY.rotate(jog(low(BTN_YUP), low(BTN_YDOWN), yMin, yMax));
+      if (startPressed) { stopXY(); Serial.println("Start!"); enter(Z_DROP); }
+      break;
+
+    case Z_DROP:
+      digitalWrite(Z_EN, HIGH);                        // Z frei: Greifer fällt durch Eigengewicht
+      if (t >= Z_DROP_TIME) {
+        digitalWrite(Z_EN, LOW);
+        digitalWrite(K_EN, LOW);
+        stepK.rotate(K_CLOSE_DIR);
+        enter(K_CLOSE);
+      }
+      break;
+
+    case K_CLOSE:
+      if (t >= K_CLOSE_TIME) { stepK.rotate(0); enter(Z_STABILIZE); }  // K bleibt bestromt = hält fest
+      break;
+
+    case Z_STABILIZE:
+      if (t >= Z_STABILIZE_TIME) { stepZ.rotate(-1); enter(Z_PULL_UP); }
+      break;
+
+    case Z_PULL_UP:
+      if (zTop || t >= Z_PULL_UP_TIME) {
+        stepZ.rotate(0);
+        Serial.println(zTop ? "Z oben" : "Z: Zeit abgelaufen, Endschalter nicht erreicht");
+        enter(XY_RETURN_TO_HOME);
+      }
+      break;
+
+    case XY_RETURN_TO_HOME:
+      stepX.rotate(xMin ? 0 : -1);
+      stepY.rotate(yMax ? 0 : 1);
+      if (xMin && yMax) {
+        stopXY();
+        stepK.rotate(K_OPEN_DIR);
+        enter(K_OPEN);
+      } else if (t > HOME_TIMEOUT) fail("Ausgabeposition nicht erreicht");
+      break;
+
+    case K_OPEN:
+      if (t >= K_OPEN_TIME) { stepK.rotate(0); digitalWrite(K_EN, HIGH); enter(FINAL_WAIT); }
+      break;
+
+    case FINAL_WAIT:
+      if (t >= FINAL_WAIT_TIME) { Serial.println("Fertig -> bereit"); enter(IDLE); }
+      break;
+
+    case ERROR_STOP:
+      break;                                           // bleibt stehen bis Reset
+  }
+}
