@@ -76,6 +76,7 @@ volatile unsigned long k_last_pulse_time = 0;
 enum SequenceState {
   IDLE,
   Z_PULLUP_INIT,
+  XY_HOME_INIT,
   Z_DROP,
   K_CLOSE,
   Z_STABILIZE,
@@ -184,7 +185,7 @@ void setup() {
   stepX.rotate(0);
   stepY.rotate(0);
   stepZ.rotate(-1);  // Set to pull up direction initially
-  LOGLN("Setup complete! Z axis will pull up on startup.\n");
+  LOGLN("Setup complete! Homing: Z hoch, dann X/Y in Home-Position.\n");
 }
 
 // ============================================================================
@@ -333,7 +334,22 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       stepZ.rotate(-1);
       if (zHit) {
         stepZ.rotate(0);
-        LOGLN("Z_PULLUP_INIT complete (endstop hit) -> IDLE\n");
+        LOGLN("Z_PULLUP_INIT complete (endstop hit) -> XY_HOME_INIT");
+        transitionToState(XY_HOME_INIT);
+      }
+      break;
+
+    case XY_HOME_INIT:
+      // Nach dem Einschalten / Reset: X und Y in die Home-Position
+      // (X an X-Min, Y an Y-Max links - wie bei der Rueckfahrt zum Auswurf).
+      // Z bleibt oben gehalten, der Greifer bleibt aus.
+      stopK();
+      digitalWrite(Z_EN, LOW);
+      stepZ.rotate(0);
+      stepX.rotate(xMinHit ? 0 : -1);
+      stepY.rotate(yMaxHitL ? 0 : 1);
+      if (xMinHit && yMaxHitL) {
+        LOGLN("XY_HOME_INIT complete -> IDLE\n");
         transitionToState(IDLE);
       }
       break;
@@ -485,16 +501,18 @@ bool resetPressed() {
   return false;
 }
 
-// Alle Motoren anhalten und wie nach dem Einschalten neu starten:
-// Z wird bestromt und faehrt hoch bis zum Endschalter, danach IDLE.
+// Alles zuruecksetzen und wie nach dem Einschalten neu referenzieren:
+// alle Motoren stoppen, Z faehrt hoch bis zum Endschalter, danach fahren
+// X und Y in ihre Home-Position, dann IDLE (spielbereit).
 void doReset() {
   stepX.rotate(0);
   stepY.rotate(0);
   stopK();
   digitalWrite(Z_EN, LOW);
   stepZ.rotate(0);
+  k_last_pulse_time = 0;
   lastButtonState = HIGH;            // Start-Taster-Erkennung zuruecksetzen
   lastButtonReleaseTime = millis();
-  LOGLN("RESET -> Z_PULLUP_INIT\n");
+  LOGLN("RESET -> Homing (Z, dann X/Y)\n");
   transitionToState(Z_PULLUP_INIT);
 }
