@@ -60,9 +60,6 @@ const unsigned long FINAL_WAIT_TIME  = 1000;
 const unsigned long Z_INIT_TIMEOUT   = 15000;
 const unsigned long HOME_TIMEOUT     = 20000;
 const unsigned long K_HOME_TIMEOUT   = 10000;         // Kralle muss so schnell am Endschalter sein
-// Normalposition der Kralle: so viele Schritte vom Endschalter "zu" aus oeffnen.
-// Standard = so weit wie beim Oeffnen im Spiel (K_OPEN_TIME bei K_SPEED_STEPS). An der Maschine anpassen.
-const long K_HOME_OPEN_STEPS = (long)K_SPEED_STEPS * K_OPEN_TIME / 1000;
 // Betriebsart 2: Kralle gibt beim Hochziehen langsam nach.
 // Umschalten: Reset-Taster gedrueckt halten und dabei 2x den Start-Taster druecken.
 // Nach dem Einschalten ist immer Betriebsart 1 (normal) aktiv.
@@ -71,7 +68,7 @@ const uint16_t K_RELAX_SPEED      = 150;              // Schritte/s (langsam)
 const long K_RELAX_STEPS          = 3000;             // max. Schritte Richtung auf
 const unsigned long RESET_DEBOUNCE   = 50;            // Reset-Taster so lange gedrueckt halten
 
-enum State { Z_PULLUP_INIT, K_HOME_CLOSE, K_HOME_OPEN, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
+enum State { Z_PULLUP_INIT, K_HOME_CLOSE, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
              XY_RETURN_TO_HOME, K_OPEN, FINAL_WAIT, ERROR_STOP };
 State state = Z_PULLUP_INIT;
 unsigned long stateStart = 0;
@@ -243,21 +240,13 @@ void loop() {
       else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter beim Start nicht erreicht");
       break;
 
-    case K_HOME_CLOSE:                                 // Kralle zu bis zum Endschalter
+    case K_HOME_CLOSE:                                 // Kralle zu bis zum Endschalter, dann X/Y Home
       if (kClosed) {
         stepK.rotate(0);
-        LOGLN("Kralle zu -> auf Normalposition oeffnen");
-        stepK.doSteps((long)K_OPEN_DIR * K_HOME_OPEN_STEPS);
-        enter(K_HOME_OPEN);
-      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Endschalter nicht erreicht");
-      break;
-
-    case K_HOME_OPEN:                                  // Kralle faehrt auf Normalposition auf
-      if (stepK.moving() == 0) {
         digitalWrite(K_EN, HIGH);
-        LOGLN("Kralle in Normalposition -> X/Y Home");
+        LOGLN("Kralle zu -> X/Y Home");
         enter(XY_HOME_INIT);
-      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Normalposition nicht erreicht");
+      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Endschalter nicht erreicht");
       break;
 
     case XY_HOME_INIT:                                 // nach Einschalten/Reset: X/Y in Home-Position
