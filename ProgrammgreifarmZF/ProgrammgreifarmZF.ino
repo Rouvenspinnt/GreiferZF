@@ -29,6 +29,9 @@ const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;
 const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;
 const uint8_t Y_LI_MIN_ENDSTOP = 66, Y_LI_MAX_ENDSTOP = 65;
 const uint8_t Z_ENDSTOP = 18;
+// Greifer-Endschalter "Kralle zu": RAMPS-Anschluss Z-Max (Pin 19), gegen GND.
+const uint8_t K_ENDSTOP = 19;
+const bool K_ENDSTOP_NC = true;   // true = Oeffner (NC), false = Schliesser (NO)
 
 // ---- MOTOREN ----
 const int STEPS_PER_REV = 200;
@@ -55,9 +58,13 @@ const unsigned long FINAL_WAIT_TIME  = 1000;
 // Sicherheits-Timeouts: länger als die längste echte Fahrt, an der Maschine prüfen.
 const unsigned long Z_INIT_TIMEOUT   = 15000;
 const unsigned long HOME_TIMEOUT     = 20000;
+const unsigned long K_HOME_TIMEOUT   = 10000;         // Kralle muss so schnell am Endschalter sein
+// Normalposition der Kralle: so viele Schritte vom Endschalter "zu" aus oeffnen.
+// Standard = so weit wie beim Oeffnen im Spiel (K_OPEN_TIME bei K_SPEED_STEPS). An der Maschine anpassen.
+const long K_HOME_OPEN_STEPS = (long)K_SPEED_STEPS * K_OPEN_TIME / 1000;
 const unsigned long RESET_DEBOUNCE   = 50;            // Reset-Taster so lange gedrueckt halten
 
-enum State { Z_PULLUP_INIT, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
+enum State { Z_PULLUP_INIT, K_HOME_CLOSE, K_HOME_OPEN, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
              XY_RETURN_TO_HOME, K_OPEN, FINAL_WAIT, ERROR_STOP };
 State state = Z_PULLUP_INIT;
 unsigned long stateStart = 0;
@@ -131,7 +138,7 @@ void setup() {
 
   const uint8_t inputs[] = { BTN_XRIGHT, BTN_XLEFT, BTN_YUP, BTN_YDOWN, BTN_DOWN,
                              X_MIN_ENDSTOP, X_MAX_ENDSTOP, Y_RE_MIN_ENDSTOP, Y_RE_MAX_ENDSTOP,
-                             Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP };
+                             Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP, K_ENDSTOP };
   for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
 
   stepX.attach(X_STEP, X_DIR);
@@ -157,6 +164,7 @@ void loop() {
   bool yMin = low(Y_RE_MIN_ENDSTOP) || low(Y_LI_MIN_ENDSTOP);
   bool yMax = low(Y_RE_MAX_ENDSTOP) || low(Y_LI_MAX_ENDSTOP);
   bool zTop = low(Z_ENDSTOP);
+  bool kClosed = K_ENDSTOP_NC ? !low(K_ENDSTOP) : low(K_ENDSTOP);
   unsigned long t = millis() - stateStart;
 
   // Start-Taster: Flanke + 200 ms Entprellung
@@ -171,8 +179,31 @@ void loop() {
   switch (state) {
     case Z_PULLUP_INIT:
       stepZ.rotate(-1);
-      if (zTop) { stepZ.rotate(0); LOGLN("Z oben -> X/Y Home"); enter(XY_HOME_INIT); }
+      if (zTop) {
+        stepZ.rotate(0);
+        LOGLN("Z oben -> Kralle schliessen bis Endschalter");
+        digitalWrite(K_EN, LOW);
+        stepK.rotate(kClosed ? 0 : K_CLOSE_DIR);
+        enter(K_HOME_CLOSE);
+      }
       else if (t > Z_INIT_TIMEOUT) fail("Z-Endschalter beim Start nicht erreicht");
+      break;
+
+    case K_HOME_CLOSE:                                 // Kralle zu bis zum Endschalter
+      if (kClosed) {
+        stepK.rotate(0);
+        LOGLN("Kralle zu -> auf Normalposition oeffnen");
+        stepK.doSteps((long)K_OPEN_DIR * K_HOME_OPEN_STEPS);
+        enter(K_HOME_OPEN);
+      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Endschalter nicht erreicht");
+      break;
+
+    case K_HOME_OPEN:                                  // Kralle faehrt auf Normalposition auf
+      if (stepK.moving() == 0) {
+        digitalWrite(K_EN, HIGH);
+        LOGLN("Kralle in Normalposition -> X/Y Home");
+        enter(XY_HOME_INIT);
+      } else if (t > K_HOME_TIMEOUT) fail("Kralle hat Normalposition nicht erreicht");
       break;
 
     case XY_HOME_INIT:                                 // nach Einschalten/Reset: X/Y in Home-Position
@@ -199,6 +230,7 @@ void loop() {
       break;
 
     case K_CLOSE:
+      if (kClosed) stepK.rotate(0);                    // ganz zu: nicht weiter gegen den Anschlag
       if (t >= K_CLOSE_TIME) { stepK.rotate(0); enter(Z_STABILIZE); }  // K bleibt bestromt = hält fest
       break;
 
