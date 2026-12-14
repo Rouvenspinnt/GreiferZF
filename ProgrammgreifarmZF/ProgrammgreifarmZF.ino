@@ -61,7 +61,9 @@ const unsigned long Z_STABILIZE_TIME = 300;
 const unsigned long Z_PULL_UP_TIME   = 8000;          // danach weiter, auch ohne Endschalter
 const unsigned long K_OPEN_TIME      = 4000;
 const unsigned long FINAL_WAIT_TIME  = 1000;
-const unsigned long DEBOUNCE_TIME    = 50;            // Entprellzeit fuer Taster
+const unsigned long PRESS_TIME       = 5;             // so lange muss ein Taster sicher gedrueckt sein
+const unsigned long DEBOUNCE_TIME    = 50;            // danach Prellen ignorieren
+const unsigned long MODE_GRACE_TIME  = 1500;          // 2. Start-Druck zaehlt noch so lange nach Loslassen von Reset
 
 // Sicherheits-Timeouts: laenger als die laengste echte Fahrt, an der Maschine pruefen.
 const unsigned long Z_INIT_TIMEOUT = 15000;
@@ -96,23 +98,32 @@ bool relaxStarted = false;                             // Kralle gibt in diesem 
 unsigned long liftStart = 0;                           // Beginn des Hochziehens
 unsigned long kOpenTime = K_OPEN_TIME;                 // Oeffnungszeit fuer diesen Spielzug
 uint8_t modePresses = 0;                               // Start-Druecke waehrend Reset gehalten
+unsigned long resetReleased = 0;                       // wann Reset losgelassen wurde
 
 // Entprellter Taster (gegen GND, interner Pullup). update() liefert true beim Druecken.
+// Auch ein ganz kurzer Tipp zaehlt: Der neue Zustand muss nur PRESS_TIME ms anliegen,
+// danach wird DEBOUNCE_TIME ms lang jedes Prellen ignoriert.
 struct Button {
   uint8_t pin;
-  bool raw, held;
-  unsigned long changed;
+  bool held;
+  unsigned long accepted;                              // letzte uebernommene Aenderung
+  unsigned long since;                                 // seit wann der Pin vom Zustand abweicht (0 = gar nicht)
   void begin(uint8_t p) {
     pin = p;
     pinMode(pin, INPUT_PULLUP);
-    raw = held = (digitalRead(pin) == LOW);            // beim Start gedrueckt = erst loslassen
-    changed = millis();
+    held = (digitalRead(pin) == LOW);                  // beim Start gedrueckt = erst loslassen
+    accepted = millis();
+    since = 0;
   }
   bool update() {
     bool now = (digitalRead(pin) == LOW);
-    if (now != raw) { raw = now; changed = millis(); }
-    if (raw != held && millis() - changed >= DEBOUNCE_TIME) {
-      held = raw;
+    unsigned long ms = millis();
+    if (now == held) { since = 0; return false; }
+    if (since == 0) since = ms | 1;
+    if (ms - since >= PRESS_TIME && ms - accepted >= DEBOUNCE_TIME) {
+      held = now;
+      accepted = ms;
+      since = 0;
       return held;
     }
     return false;
@@ -229,16 +240,20 @@ void loop() {
   bool startPressed = startBtn.update();
   bool resetHeld = false;
 #if !DEBUG_SERIAL
+  bool wasHeld = resetBtn.held;
   if (resetBtn.update()) {                             // Reset hat Vorrang, auch aus ERROR_STOP
     modePresses = 0;
     startHoming();
-    return;
   }
   resetHeld = resetBtn.held;
-  if (!resetHeld) {
-    modePresses = 0;
-  } else if (startPressed) {                           // Reset gehalten + 2x Start = Betriebsart wechseln
-    startPressed = false;                              // startet kein Spiel
+  if (wasHeld && !resetHeld) resetReleased = millis();
+
+  // Betriebsart wechseln: Reset halten und 2x Start druecken. Der 2. Druck zaehlt
+  // auch noch kurz nach dem Loslassen von Reset. Diese Druecke starten kein Spiel.
+  bool inGrace = modePresses > 0 && millis() - resetReleased < MODE_GRACE_TIME;
+  if (!resetHeld && !inGrace) modePresses = 0;
+  if (startPressed && (resetHeld || inGrace)) {
+    startPressed = false;
     if (++modePresses >= 2) {
       modePresses = 0;
       relaxMode = !relaxMode;
