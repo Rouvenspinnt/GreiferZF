@@ -203,8 +203,11 @@ void loop() {
   // ---- PULSE K MOTOR ----
   pulseKMotor();
   // ---- READ ENDSTOP SENSORS ----
-  bool xMinHit = (digitalRead(X_MIN_ENDSTOP) == LOW);
-  bool xMaxHit = (digitalRead(X_MAX_ENDSTOP) == LOW);
+  // X-Endschalter sind Oeffner (normally closed) gegen GND:
+  // nicht betaetigt = geschlossen = LOW, betaetigt = offen = HIGH.
+  // Kabelbruch liest ebenfalls HIGH -> X bleibt sicher stehen.
+  bool xMinHit = (digitalRead(X_MIN_ENDSTOP) == HIGH);
+  bool xMaxHit = (digitalRead(X_MAX_ENDSTOP) == HIGH);
   bool yMinHitR = (digitalRead(Y_RE_MIN_ENDSTOP) == LOW);
   bool yMaxHitR = (digitalRead(Y_RE_MAX_ENDSTOP) == LOW);
   bool yMinHitL = (digitalRead(Y_LI_MIN_ENDSTOP) == LOW);
