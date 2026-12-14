@@ -24,6 +24,7 @@ const uint8_t K_STEP = 26, K_DIR = 28, K_EN = 24;   // E0
 const uint8_t BTN_XRIGHT = 42, BTN_XLEFT = 40, BTN_YUP = 64, BTN_YDOWN = 44;
 const uint8_t BTN_DOWN = 59;                          // Start-Taster
 const uint8_t BTN_RESET = 1;                          // Reset-Taster zwischen Pin 1 und GND
+const uint8_t MODE_SWITCH = 57;                       // Betriebsart: geschlossen (GND) = normal
 
 const uint8_t X_MIN_ENDSTOP = 3,  X_MAX_ENDSTOP = 2;
 const uint8_t Y_RE_MIN_ENDSTOP = 15, Y_RE_MAX_ENDSTOP = 14;
@@ -62,6 +63,10 @@ const unsigned long K_HOME_TIMEOUT   = 10000;         // Kralle muss so schnell 
 // Normalposition der Kralle: so viele Schritte vom Endschalter "zu" aus oeffnen.
 // Standard = so weit wie beim Oeffnen im Spiel (K_OPEN_TIME bei K_SPEED_STEPS). An der Maschine anpassen.
 const long K_HOME_OPEN_STEPS = (long)K_SPEED_STEPS * K_OPEN_TIME / 1000;
+// Betriebsart offen: Kralle gibt beim Hochziehen langsam nach.
+const unsigned long K_RELAX_DELAY = 300;              // ms nach Beginn des Hochziehens
+const uint16_t K_RELAX_SPEED      = 150;              // Schritte/s (langsam)
+const long K_RELAX_STEPS          = 3000;             // max. Schritte Richtung auf
 const unsigned long RESET_DEBOUNCE   = 50;            // Reset-Taster so lange gedrueckt halten
 
 enum State { Z_PULLUP_INIT, K_HOME_CLOSE, K_HOME_OPEN, XY_HOME_INIT, IDLE, Z_DROP, K_CLOSE, Z_STABILIZE, Z_PULL_UP,
@@ -72,6 +77,18 @@ bool lastDown = true;                                  // erst nach Loslassen st
 unsigned long lastDownChange = 0;
 unsigned long resetLowSince = 0;                       // seit wann der Reset-Taster gedrueckt ist
 bool resetDone = false;                                // pro Tastendruck nur einmal ausloesen
+unsigned long liftStart = 0;                           // Beginn des Hochziehens
+bool relaxStarted = false;
+unsigned long kOpenTime = K_OPEN_TIME;                 // Oeffnungszeit fuer diesen Spielzug
+
+// Kralle auf Ausgabeposition oeffnen. Hat sie vorher schon nachgegeben, wird die
+// Oeffnungszeit um diese Schritte verkuerzt, damit sie wieder in der Normalposition endet.
+void startOpenK() {
+  long done = relaxStarted ? labs(stepK.readSteps()) : 0;
+  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
+  kOpenTime = K_OPEN_TIME - (unsigned long)(done * 1000L / K_SPEED_STEPS);
+  stepK.rotate(K_OPEN_DIR);
+}
 
 bool low(uint8_t pin) { return digitalRead(pin) == LOW; }
 
@@ -116,6 +133,8 @@ void doReset() {
   stepK.rotate(0);
   digitalWrite(Z_EN, LOW);                             // Z halten, Greifer faellt nicht
   digitalWrite(K_EN, HIGH);                            // Greifer stromlos (wie nach dem Einschalten)
+  stepK.setSpeedSteps(K_SPEED_STEPS * 10);
+  relaxStarted = false;
   lastDown = true;                                     // Start erst nach Loslassen
   lastDownChange = millis();
   LOGLN("RESET -> Z hoch, dann X/Y Home");
@@ -138,7 +157,7 @@ void setup() {
 
   const uint8_t inputs[] = { BTN_XRIGHT, BTN_XLEFT, BTN_YUP, BTN_YDOWN, BTN_DOWN,
                              X_MIN_ENDSTOP, X_MAX_ENDSTOP, Y_RE_MIN_ENDSTOP, Y_RE_MAX_ENDSTOP,
-                             Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP, K_ENDSTOP };
+                             Y_LI_MIN_ENDSTOP, Y_LI_MAX_ENDSTOP, Z_ENDSTOP, K_ENDSTOP, MODE_SWITCH };
   for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
 
   stepX.attach(X_STEP, X_DIR);
@@ -166,6 +185,15 @@ void loop() {
   bool zTop = low(Z_ENDSTOP);
   bool kClosed = K_ENDSTOP_NC ? !low(K_ENDSTOP) : low(K_ENDSTOP);
   unsigned long t = millis() - stateStart;
+
+  // Betriebsart offen: kurz nach Beginn des Hochziehens gibt die Kralle langsam nach
+  if ((state == Z_PULL_UP || state == XY_RETURN_TO_HOME) && !relaxStarted &&
+      millis() - liftStart >= K_RELAX_DELAY && !low(MODE_SWITCH)) {
+    relaxStarted = true;
+    stepK.setZero();
+    stepK.setSpeedSteps(K_RELAX_SPEED * 10);
+    stepK.doSteps((long)K_OPEN_DIR * K_RELAX_STEPS);
+  }
 
   // Start-Taster: Flanke + 200 ms Entprellung
   bool down = low(BTN_DOWN);
@@ -220,6 +248,7 @@ void loop() {
       break;
 
     case Z_DROP:
+      relaxStarted = false;
       digitalWrite(Z_EN, HIGH);                        // Z frei: Greifer fällt durch Eigengewicht
       if (t >= Z_DROP_TIME) {
         digitalWrite(Z_EN, LOW);
@@ -235,7 +264,7 @@ void loop() {
       break;
 
     case Z_STABILIZE:
-      if (t >= Z_STABILIZE_TIME) { stepZ.rotate(-1); enter(Z_PULL_UP); }
+      if (t >= Z_STABILIZE_TIME) { stepZ.rotate(-1); liftStart = millis(); enter(Z_PULL_UP); }
       break;
 
     case Z_PULL_UP:
@@ -251,13 +280,13 @@ void loop() {
       stepY.rotate(yMax ? 0 : 1);
       if (xMin && yMax) {
         stopXY();
-        stepK.rotate(K_OPEN_DIR);
+        startOpenK();
         enter(K_OPEN);
       } else if (t > HOME_TIMEOUT) fail("Ausgabeposition nicht erreicht");
       break;
 
     case K_OPEN:
-      if (t >= K_OPEN_TIME) { stepK.rotate(0); digitalWrite(K_EN, HIGH); enter(FINAL_WAIT); }
+      if (t >= kOpenTime) { stepK.rotate(0); digitalWrite(K_EN, HIGH); enter(FINAL_WAIT); }
       break;
 
     case FINAL_WAIT:
