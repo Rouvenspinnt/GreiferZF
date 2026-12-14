@@ -1,4 +1,18 @@
 #include <MobaTools.h>
+
+// ---- SERIELLE AUSGABE ----
+// Pin 1 (TX0) ist der Sendepin der seriellen Schnittstelle. Solange der
+// Reset-Taster an Pin 1 haengt, muss die serielle Ausgabe aus sein (0).
+// Zum Debuggen am PC auf 1 stellen - dann funktioniert der Reset-Taster nicht.
+#define DEBUG_SERIAL 0
+#if DEBUG_SERIAL
+  #define LOG(x)   Serial.print(x)
+  #define LOGLN(x) Serial.println(x)
+#else
+  #define LOG(x)
+  #define LOGLN(x)
+#endif
+
 // ---- PIN DEFINITIONS ----
 // X Axis
 const uint8_t X_STEP = 54, X_DIR = 55, X_EN = 38;
@@ -29,6 +43,12 @@ const uint8_t BTN_YDOWN = 44;
 
 // ---- CONTROL BUTTON ----
 const uint8_t BTN_DOWN = 59;
+
+// ---- RESET BUTTON ----
+// Taster zwischen Pin 1 und GND (interner Pullup, gedrueckt = LOW).
+// Stoppt alle Motoren und startet neu wie nach dem Einschalten (Z faehrt hoch).
+const uint8_t BTN_RESET = 1;
+const unsigned long RESET_DEBOUNCE_TIME = 50;
 
 // ---- ENDSTOP SENSORS ----
 const uint8_t X_MIN_ENDSTOP = 3;
@@ -68,6 +88,8 @@ SequenceState currentState = Z_PULLUP_INIT;
 unsigned long stateStartTime = 0;
 bool lastButtonState = HIGH;
 unsigned long lastButtonReleaseTime = 0;
+unsigned long resetLowSince = 0;   // seit wann der Reset-Taster LOW ist
+bool resetHandled = false;         // Reset fuer diesen Tastendruck schon ausgefuehrt
 
 // ---- FUNCTION DECLARATIONS ----
 void handleJoystickControl(bool xMinHit, bool xMaxHit, bool yMinHitR, bool yMaxHitR,
@@ -78,17 +100,24 @@ unsigned long getStateElapsedTime();
 void moveK(int direction, int speed);
 void stopK();
 void pulseKMotor();
+bool resetPressed();
+void doReset();
 
 // ============================================================================
 // SETUP
 // ============================================================================
 
 void setup() {
+#if DEBUG_SERIAL
   Serial.begin(9600);
-  Serial.println("\n\n=== Claw Machine Starting ===");
-  Serial.println("XYZ Motors: ST4118L1804-A (NEMA 17)");
-  Serial.println("K Motor: Astrosyn NEMA 11 (Direct Pulse Control)");
-  Serial.println("Power Supply: 15V 5A\n");
+#else
+  // Pin 1 als Eingang fuer den Reset-Taster (UART bleibt aus)
+  pinMode(BTN_RESET, INPUT_PULLUP);
+#endif
+  LOGLN("\n\n=== Claw Machine Starting ===");
+  LOGLN("XYZ Motors: ST4118L1804-A (NEMA 17)");
+  LOGLN("K Motor: Astrosyn NEMA 11 (Direct Pulse Control)");
+  LOGLN("Power Supply: 15V 5A\n");
   // Initialize enable pins (LOW = enabled)
   pinMode(X_EN, OUTPUT);
   pinMode(Y_EN, OUTPUT);
@@ -112,31 +141,31 @@ void setup() {
   stepX.setSpeed(X_SPEED);
   stepY.setSpeed(Y_SPEED);
   stepZ.setSpeed(Z_SPEED);
-  Serial.print("X Speed: ");
-  Serial.print(X_SPEED);
-  Serial.println(" steps/sec");
-  Serial.print("Y Speed: ");
-  Serial.print(Y_SPEED);
-  Serial.println(" steps/sec");
-  Serial.print("Z Speed: ");
-  Serial.print(Z_SPEED);
-  Serial.println(" steps/sec");
-  Serial.print("K Speed: ");
-  Serial.print(K_SPEED);
-  Serial.println(" steps/sec (Direct Pulse Control)\n");
-  Serial.println("=== SEQUENCE TIMING ===");
-  Serial.print("Z_DROP_TIME: ");
-  Serial.print(Z_DROP_TIME);
-  Serial.println(" ms");
-  Serial.print("K_CLOSE_TIME: ");
-  Serial.print(K_CLOSE_TIME);
-  Serial.println(" ms");
-  Serial.print("K_OPEN_TIME: ");
-  Serial.print(K_OPEN_TIME);
-  Serial.println(" ms");
-  Serial.print("FINAL_WAIT_TIME: ");
-  Serial.print(FINAL_WAIT_TIME);
-  Serial.println(" ms\n");
+  LOG("X Speed: ");
+  LOG(X_SPEED);
+  LOGLN(" steps/sec");
+  LOG("Y Speed: ");
+  LOG(Y_SPEED);
+  LOGLN(" steps/sec");
+  LOG("Z Speed: ");
+  LOG(Z_SPEED);
+  LOGLN(" steps/sec");
+  LOG("K Speed: ");
+  LOG(K_SPEED);
+  LOGLN(" steps/sec (Direct Pulse Control)\n");
+  LOGLN("=== SEQUENCE TIMING ===");
+  LOG("Z_DROP_TIME: ");
+  LOG(Z_DROP_TIME);
+  LOGLN(" ms");
+  LOG("K_CLOSE_TIME: ");
+  LOG(K_CLOSE_TIME);
+  LOGLN(" ms");
+  LOG("K_OPEN_TIME: ");
+  LOG(K_OPEN_TIME);
+  LOGLN(" ms");
+  LOG("FINAL_WAIT_TIME: ");
+  LOG(FINAL_WAIT_TIME);
+  LOGLN(" ms\n");
   // Initialize joystick buttons
   pinMode(BTN_XRIGHT, INPUT_PULLUP);
   pinMode(BTN_XLEFT, INPUT_PULLUP);
@@ -155,7 +184,7 @@ void setup() {
   stepX.rotate(0);
   stepY.rotate(0);
   stepZ.rotate(-1);  // Set to pull up direction initially
-  Serial.println("Setup complete! Z axis will pull up on startup.\n");
+  LOGLN("Setup complete! Z axis will pull up on startup.\n");
 }
 
 // ============================================================================
@@ -163,6 +192,13 @@ void setup() {
 // ============================================================================
 
 void loop() {
+#if !DEBUG_SERIAL
+  // ---- RESET BUTTON (hat Vorrang vor allem anderen) ----
+  if (resetPressed()) {
+    doReset();
+    return;
+  }
+#endif
   // ---- PULSE K MOTOR ----
   pulseKMotor();
   // ---- READ ENDSTOP SENSORS ----
@@ -178,7 +214,7 @@ void loop() {
   // ---- BUTTON PRESS DETECTION ----
   if (downPressed && !lastButtonState && currentState == IDLE) {
     if (millis() - lastButtonReleaseTime > 200) {
-      Serial.println("Button pressed - Starting sequence!\n");
+      LOGLN("Button pressed - Starting sequence!\n");
       transitionToState(Z_DROP);
     }
   }
@@ -297,7 +333,7 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       stepZ.rotate(-1);
       if (zHit) {
         stepZ.rotate(0);
-        Serial.println("Z_PULLUP_INIT complete (endstop hit) -> IDLE\n");
+        LOGLN("Z_PULLUP_INIT complete (endstop hit) -> IDLE\n");
         transitionToState(IDLE);
       }
       break;
@@ -310,7 +346,7 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       digitalWrite(Z_EN, HIGH); // HIGH = disabled (motor free) for drop
       stepZ.rotate(0);
       if (elapsed >= Z_DROP_TIME) {
-        Serial.println("Z_DROP complete -> K_CLOSE");
+        LOGLN("Z_DROP complete -> K_CLOSE");
         transitionToState(K_CLOSE);
       }
       break;
@@ -323,9 +359,9 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       moveK(-1, K_SPEED);
       if (elapsed >= K_CLOSE_TIME) {
         stopK();
-        Serial.print("K_CLOSE complete after ");
-        Serial.print(elapsed);
-        Serial.println(" ms -> Z_STABILIZE");
+        LOG("K_CLOSE complete after ");
+        LOG(elapsed);
+        LOGLN(" ms -> Z_STABILIZE");
         transitionToState(Z_STABILIZE);
       }
       break;
@@ -336,7 +372,7 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       digitalWrite(Z_EN, LOW);
       stepZ.rotate(0);
       if (elapsed >= Z_STABILIZE_TIME) {
-        Serial.println("Z_STABILIZE complete -> Z_PULL_UP");
+        LOGLN("Z_STABILIZE complete -> Z_PULL_UP");
         transitionToState(Z_PULL_UP);
       }
       break;
@@ -349,11 +385,11 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       stepZ.rotate(-1);
       if (zHit || elapsed >= Z_PULL_UP_TIME) {
         stepZ.rotate(0);
-        Serial.print("Z_PULL_UP complete (");
+        LOG("Z_PULL_UP complete (");
         if (zHit) {
-          Serial.println("endstop hit) -> XY_RETURN_TO_HOME");
+          LOGLN("endstop hit) -> XY_RETURN_TO_HOME");
         } else {
-          Serial.println("timeout) -> XY_RETURN_TO_HOME");
+          LOGLN("timeout) -> XY_RETURN_TO_HOME");
         }
         transitionToState(XY_RETURN_TO_HOME);
       }
@@ -375,7 +411,7 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       if (xMinHit && yMaxHitL) {
         stepX.rotate(0);
         stepY.rotate(0);
-        Serial.println("XY_RETURN_TO_HOME complete -> K_OPEN");
+        LOGLN("XY_RETURN_TO_HOME complete -> K_OPEN");
         transitionToState(K_OPEN);
       }
       break;
@@ -386,9 +422,9 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       moveK(1, K_SPEED);
       if (elapsed >= K_OPEN_TIME) {
         stopK();
-        Serial.print("K_OPEN complete after ");
-        Serial.print(elapsed);
-        Serial.println(" ms -> FINAL_WAIT");
+        LOG("K_OPEN complete after ");
+        LOG(elapsed);
+        LOGLN(" ms -> FINAL_WAIT");
         transitionToState(FINAL_WAIT);
       }
       break;
@@ -398,7 +434,7 @@ void handleSequence(bool xMinHit, bool yMaxHitL, bool zHit) {
       stepZ.rotate(0);
       stopK();
       if (elapsed >= FINAL_WAIT_TIME) {
-        Serial.println("FINAL_WAIT complete -> IDLE\n");
+        LOGLN("FINAL_WAIT complete -> IDLE\n");
         transitionToState(IDLE);
       }
       break;
@@ -425,4 +461,40 @@ void transitionToState(SequenceState newState) {
 }
 unsigned long getStateElapsedTime() {
   return millis() - stateStartTime;
+}
+
+// ============================================================================
+// RESET BUTTON
+// ============================================================================
+// Liefert genau einmal true pro Tastendruck, wenn der Taster mindestens
+// RESET_DEBOUNCE_TIME ms durchgehend gedrueckt ist.
+bool resetPressed() {
+  if (digitalRead(BTN_RESET) == HIGH) {
+    resetLowSince = 0;
+    resetHandled = false;
+    return false;
+  }
+  if (resetLowSince == 0) {
+    resetLowSince = millis();
+    if (resetLowSince == 0) resetLowSince = 1;
+  }
+  if (!resetHandled && millis() - resetLowSince >= RESET_DEBOUNCE_TIME) {
+    resetHandled = true;
+    return true;
+  }
+  return false;
+}
+
+// Alle Motoren anhalten und wie nach dem Einschalten neu starten:
+// Z wird bestromt und faehrt hoch bis zum Endschalter, danach IDLE.
+void doReset() {
+  stepX.rotate(0);
+  stepY.rotate(0);
+  stopK();
+  digitalWrite(Z_EN, LOW);
+  stepZ.rotate(0);
+  lastButtonState = HIGH;            // Start-Taster-Erkennung zuruecksetzen
+  lastButtonReleaseTime = millis();
+  LOGLN("RESET -> Z_PULLUP_INIT\n");
+  transitionToState(Z_PULLUP_INIT);
 }
